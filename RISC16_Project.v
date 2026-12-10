@@ -19,6 +19,32 @@ module instr_mem (
     input  wire [15:0] addr,
     output reg  [15:0] instr
 );
+`ifdef SIM
+    // Writable only in simulation so the testbench can run a full-ISA
+    // program. Synthesis does not define SIM and keeps the demo ROM below.
+    reg [15:0] mem [0:1023];
+    integer k;
+    initial begin
+        for (k = 0; k < 1024; k = k + 1)
+            mem[k] = 16'b0;
+        mem[0] = 16'b1001_0101_1100_1001; // LW
+        mem[1] = 16'b1001_0110_1100_1010; // LW
+        mem[2] = 16'b0000_0111_0101_0110; // ADD
+        mem[3] = 16'b1010_0111_1100_1011; // SW
+        mem[4] = 16'b1000_1000_1111_1010; // LI
+        mem[5] = 16'b0001_0100_1000_0101; // SUB
+        mem[6] = 16'b1010_0100_1100_1100; // SW
+        mem[7] = 16'b0111_0011_0111_0000; // SRA
+        mem[8] = 16'b0100_0010_0011_0100; // XOR
+        mem[9] = 16'b1010_0010_1100_1101; // SW
+    end
+    always @(*) begin
+        if (addr < 1024)
+            instr = mem[addr[9:0]];
+        else
+            instr = 16'b0;
+    end
+`else
     always @(*) begin
         case (addr)
             16'd0:  instr = 16'b1001_0101_1100_1001; // LW 
@@ -34,6 +60,7 @@ module instr_mem (
             default: instr = 16'b0000_0000_0000_0000; //default case
         endcase
     end
+`endif
 endmodule
 
 module ir (
@@ -177,9 +204,9 @@ end
 
         case (state)
             FETCH: begin
-                pc_write = 1;
-                ir_load  = 1;
-                mem_read = 1; 
+                // Instruction fetch only. PC increments later, in WB_PC,
+                // so each instruction advances the PC exactly once.
+                ir_load = 1;
             end
 
             DECODE: begin    
@@ -211,18 +238,58 @@ end
 
             WB_PC: begin
                 pc_write = 1;
+                // The ALU is combinational and the register file captures
+                // write_data on this edge, so the operation select has to
+                // still be the instruction's operation here. Leaving it at
+                // the default ADD made SUB, logic, and shifts write a sum.
                 case (opcode)
-                    4'b0000, 4'b0001, 4'b0010, 4'b0011,
-                    4'b0100, 4'b0101, 4'b0110, 4'b0111: reg_write = 1;
-                    4'b1000: begin                    
+                    4'b0000: begin
+                        alu_control = 4'b0000;
                         reg_write   = 1;
-                        alu_src_sel = 2'b10;
                     end
-                    4'b1001: begin                    
+                    4'b0001: begin
+                        alu_control = 4'b0001;
+                        reg_write   = 1;
+                    end
+                    4'b0010: begin
+                        alu_control = 4'b0010;
+                        reg_write   = 1;
+                    end
+                    4'b0011: begin
+                        alu_control = 4'b0011;
+                        reg_write   = 1;
+                    end
+                    4'b0100: begin
+                        alu_control = 4'b0100;
+                        reg_write   = 1;
+                    end
+                    4'b0101: begin
+                        alu_control = 4'b0101;
+                        reg_write   = 1;
+                    end
+                    4'b0110: begin
+                        alu_control = 4'b0110;
+                        reg_write   = 1;
+                    end
+                    4'b0111: begin
+                        alu_control = 4'b0111;
+                        reg_write   = 1;
+                    end
+                    4'b1000: begin
+                        reg_write   = 1;
+                        alu_src_sel = 2'b10; // B = imm, A forced to 0
+                        alu_control = 4'b0000;
+                    end
+                    4'b1001: begin
+                        // Address is still the immediate on this edge, and
+                        // mem_read must stay 1 or the load data collapses to 0.
                         reg_write   = 1;
                         mem_to_reg  = 1;
+                        mem_read    = 1;
+                        alu_src_sel = 2'b01;
+                        alu_control = 4'b0000;
                     end
-                    default: ; 
+                    default: ;
                 endcase
             end
         endcase
@@ -262,15 +329,11 @@ end
 
   
     always @(posedge clk) begin
-        if (mem_write)
+        if (mem_write) begin
             memory[addr] <= write_data;
+            $display("MEM[%0d] <= %d at time %0t", addr, write_data, $time); // DEBUG
+        end
     end
-always @(posedge clk) begin
-    if (mem_write) begin
-        memory[addr] <= write_data;
-        $display("MEM[%0d] <= %d at time %0t", addr, write_data, $time); // DEBUG
-    end
-end
 
     assign mem203 = memory[203];
     assign mem204 = memory[204];
@@ -367,6 +430,8 @@ module risc16_top (
     wire        mem_read, mem_write, mem_to_reg;
     wire [3:0]  alu_control;
     wire [1:0]  alu_src_sel;
+    wire [3:0]  read_reg1_addr;
+    wire [15:0] alu_a;
 
 
     assign opcode = ir_out[15:12];
@@ -375,7 +440,14 @@ module risc16_top (
     assign rt     = ir_out[3:0];
     assign imm    = ir_out[7:0];
 
- 
+    // SW keeps its source register in [11:8]. Other opcodes read Rs from [7:4].
+    assign read_reg1_addr = (opcode == 4'b1010) ? rd : rs;
+
+    // Register ops use Rs on A and Rt (alu_src_sel 00) on B.
+    // LI / LW / SW put a zero-extended immediate on B; A is 0 so the
+    // ALU result is the immediate itself, not Rs or Rt plus the immediate.
+    assign alu_a = (alu_src_sel == 2'b00) ? reg_data1 : 16'h0000;
+
     reg [15:0] operand_b;
     always @(*) begin
         case (alu_src_sel)
@@ -434,7 +506,7 @@ module risc16_top (
         .clk(CLK100MHZ),
         .rst(rst),
         .reg_write(reg_write),
-        .read_reg1(rs),
+        .read_reg1(read_reg1_addr),
         .read_reg2(rt),
         .write_reg(rd),
         .write_data(write_data),
@@ -443,8 +515,8 @@ module risc16_top (
     );
 
         alu u_alu (
-        .A(reg_data2),             // FIXED: Rt is the base for address
-        .B(operand_b),             // Immediate
+        .A(alu_a),
+        .B(operand_b),
         .alu_control(alu_control),
         .result(alu_result),
         .zero(zero)
@@ -455,7 +527,7 @@ module risc16_top (
         .mem_read(mem_read),
         .mem_write(mem_write),
         .addr(alu_result),
-        .write_data(reg_data1),    // FIXED: Rs is the value to store
+        .write_data(reg_data1),
         .read_data(mem_data),
         .mem203(mem203),
         .mem204(mem204),

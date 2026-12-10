@@ -24,12 +24,12 @@ flowchart LR
   IM --> IR[Instruction Register]
   IR -- opcode --> CTRL[FSM Controller]
   IR -- rs / rt / rd --> RF[Register File 16x16]
-  IR -- imm8 --> MUXB{ALU src mux}
-  RF -- rs data --> MUXB
-  RF -- rt data --> ALU
+  IR -- imm8 --> MUXB{ALU B mux}
+  RF -- rt data --> MUXB
   MUXB --> ALU[ALU]
-  ALU -- address --> DM[Data Memory 256x16]
-  RF -- rs data --> DM
+  RF -- rs, or 0 for immediates --> ALU
+  ALU -- result / address --> DM[Data Memory 256x16]
+  RF -- store data --> DM
   DM --> MUXW{mem_to_reg}
   ALU --> MUXW
   MUXW -- write data --> RF
@@ -40,39 +40,37 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
   [*] --> FETCH
-  FETCH --> DECODE: IR <= IMEM[PC], PC <= PC+1
+  FETCH --> DECODE: IR <= IMEM[PC]
   DECODE --> EXECUTE
-  EXECUTE --> WB_PC: ALU op / memory access
+  EXECUTE --> WB_PC: ALU op / memory store
   WB_PC --> FETCH: register write-back, PC <= PC+1
 ```
-> TODO (Javi): confirm whether incrementing the PC in both FETCH and WB_PC is intended.
+The PC advances once per instruction, during WB_PC. Fetch only loads `IMEM[PC]`.
 
 ## Instruction formats (16 bits)
-| Field | Bits |
-|---|---|
-| Opcode | [15:12] |
-| rd | [11:8] |
-| rs / imm[7:4] | [7:4] |
-| rt / imm[3:0] | [3:0] |
+| Field | Bits | R-type / NOT / SLA / SRA | LI / LW | SW |
+|---|---|---|---|---|
+| Opcode | [15:12] | opcode | opcode | opcode |
+| rd / source | [11:8] | destination | destination | source register |
+| rs / imm[7:4] | [7:4] | rs | imm8[7:4] | imm8[7:4] |
+| rt / imm[3:0] | [3:0] | rt (ignored by NOT, SLA, SRA) | imm8[3:0] | imm8[3:0] |
 
-## Instruction set (from `controller` and `instr_mem`)
-| Mnemonic | Opcode | Operation (as wired in the code) |
-|---|---|---|
-| ADD | 0000 | R[rd] ← R[rt] + operand_b |
-| SUB | 0001 | R[rd] ← R[rt] − operand_b |
-| AND | 0010 | R[rd] ← R[rt] & operand_b (in ALU/controller; not in demo ROM) |
-| OR  | 0011 | R[rd] ← R[rt] \| operand_b (in ALU/controller; not in demo ROM) |
-| XOR | 0100 | R[rd] ← R[rt] ^ operand_b |
-| NOT | 0101 | R[rd] ← ~R[rt] (in ALU/controller; not in demo ROM) |
-| SLA | 0110 | R[rd] ← R[rt] <<< 1 (in ALU/controller; not in demo ROM) |
-| SRA | 0111 | R[rd] ← R[rd] >>> 1 (arithmetic) |
-| LI  | 1000 | R[rd] ← imm8 |
-| LW  | 1001 | R[rd] ← DMEM[R[rt] + imm8] |
-| SW  | 1010 | DMEM[R[rt] + imm8] ← R[rs] |
+## Instruction set
+| Mnemonic | Opcode | Assembly | Operation |
+|---|---|---|---|
+| ADD | 0000 | ADD rd, rs, rt | R[rd] ← R[rs] + R[rt] |
+| SUB | 0001 | SUB rd, rs, rt | R[rd] ← R[rs] − R[rt] |
+| AND | 0010 | AND rd, rs, rt | R[rd] ← R[rs] & R[rt] |
+| OR  | 0011 | OR rd, rs, rt | R[rd] ← R[rs] \| R[rt] |
+| XOR | 0100 | XOR rd, rs, rt | R[rd] ← R[rs] ^ R[rt] |
+| NOT | 0101 | NOT rd, rs | R[rd] ← ~R[rs] |
+| SLA | 0110 | SLA rd, rs | R[rd] ← R[rs] << 1 |
+| SRA | 0111 | SRA rd, rs | R[rd] ← R[rs] >>> 1 (arithmetic) |
+| LI  | 1000 | LI rd, imm8 | R[rd] ← zero-extend(imm8) |
+| LW  | 1001 | LW rd, imm8 | R[rd] ← DMEM[zero-extend(imm8)] |
+| SW  | 1010 | SW rs, imm8 | DMEM[zero-extend(imm8)] ← R[rs] |
 
-> TODO (Javi): the ALU's A input is wired to Rt and operand_b (sel 00) is also Rt, so
-> R-type ops appear to use Rt twice. Confirm the intended operand mapping and fix the RTL
-> or this table.
+SRA is opcode `0111`. The demo word `0111_0011_0111_0000` is `SRA r3, r7`. Opcode `0110` is SLA. Immediates are zero-extended to 16 bits. AND, OR, NOT, and SLA are implemented; the on-board demo ROM does not use them.
 
 ## Demo program
 | Addr | Instruction | Encoding |
@@ -89,7 +87,19 @@ stateDiagram-v2
 | 9 | SW 2, 205 | 1010_0010_1100_1101 |
 
 Data memory is preloaded with DMEM[201] = 12 and DMEM[202] = 4.
-> TODO (Javi): add the expected vs. observed values at 203/204/205 from the board demo.
+After these ten instructions the architectural result is:
+
+| Location | Value | How |
+|---|---|---|
+| R5 | 12 | LW from 201 |
+| R6 | 4 | LW from 202 |
+| R7, DMEM[203] | 16 | 12 + 4 |
+| R8 | 250 | LI |
+| R4, DMEM[204] | 238 | 250 − 12 |
+| R3 | 8 | 16 >>> 1 |
+| R2, DMEM[205] | 230 | 8 XOR 238 |
+
+SW[1:0] shows DMEM[203], [204], or [205] in decimal on the 7-segment display: 16, 238, or 230.
 
 ## Hazards
 None are handled in hardware. The processor runs one instruction at a time over four
@@ -99,18 +109,19 @@ is a register written in WB_PC and read in a later instruction's EXECUTE state, 
 because the write happens a full instruction earlier.
 
 ## Simulation
-No testbench is included yet. To simulate with open-source tools:
+`tb/tb_risc16.v` is a self-checking testbench. It runs the hard-coded demo ROM, then a program that uses all 11 opcodes, and checks the PC, every register, and data memory.
 ```bash
-iverilog -g2012 -o sim.out RISC16_Project.v tb/tb_risc16.v
-vvp sim.out
-gtkwave dump.vcd
+iverilog -g2012 -DSIM -o /tmp/tb_risc16.vvp RISC16_Project.v tb/tb_risc16.v
+vvp /tmp/tb_risc16.vvp
 ```
+`-DSIM` enables a simulation-only instruction memory that the testbench loads. Vivado does not define `SIM`, so synthesis still uses the case-statement demo ROM. The top module is still `risc16_top`, with the same ports.
+
 In Vivado: open the project, set `risc16_top` as top, and run Behavioral Simulation.
-> TODO (Javi): add `tb/tb_risc16.v` and a waveform screenshot from the report.
 
 ## Verification approach
-- So far: behavioral simulation in Vivado plus on-board checks on the Nexys 4 DDR, with the results read on the 7-segment display (report pp. 10–12).
-- Planned: a self-checking SystemVerilog testbench with a reference model, then a UVM environment (agents, scoreboard, functional coverage) as part of my design verification rotation.
+- Behavioral simulation in Vivado and on-board checks on the Nexys 4 DDR, with the results read on the 7-segment display (report pp. 10–12).
+- `tb/tb_risc16.v` checks the demo program and every opcode against expected register and memory values (Icarus Verilog).
+- Planned: a UVM environment (agents, scoreboard, functional coverage).
 
 ## Debugging notes (from development)
 - 7-segment flicker and wrong values: fixed by changing the display multiplexing and BCD logic.
@@ -120,12 +131,13 @@ In Vivado: open the project, set `risc16_top` as top, and run Behavioral Simulat
 ## Repository layout
 ```
 RISC16_Project.v                      All RTL modules
+tb/tb_risc16.v                        Self-checking ISA testbench
 RISC16_FPGA_Report_JavierUribe.pdf    Lab report (block diagram, ASM chart, simulation, board photos)
 ```
 
 ## Future work
-- [ ] Self-checking testbench and assertions (SystemVerilog)
-- [ ] UVM testbench for the RISC-16
+- [x] Self-checking testbench (`tb/tb_risc16.v`)
+- [ ] SystemVerilog assertions and a UVM testbench for the RISC-16
 - [ ] Convert to a 5-stage pipelined design with forwarding and hazard detection
 - [ ] Add branch instructions and an assembler for the ISA
 - [ ] Split modules into separate files; remove `$display` debug statements
